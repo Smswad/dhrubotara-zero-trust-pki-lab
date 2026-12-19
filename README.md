@@ -2,7 +2,7 @@
 
 An isolated 4-VM Public Key Infrastructure (PKI) and defense-in-depth communications lab built for **Dhrubotara Diagnostics Ltd.** (fictional clinical diagnostic network) as part of **CSE487: Cyber Security, Ethics and Law (Fall 2026, Track 2)** at East West University.
 
-> **Demo Video:** [Watch Full Recorded Demonstration](https://drive.google.com/file/d/1x8xideshjRdtira6yjY1v3_wHdF9ea9t/view?usp=sharing)  
+> **Demo Video:** [Watch Full Recorded Demonstration](https://youtu.be/loRlLd01q0k?si=BGRvUJzuIh4RW8ou)  
 > **Final Report:** [CSE487_Team3_Track2_PKI_Final_Report.pdf](docs/CSE487_Team3_Track2_PKI_Final_Report.pdf)
 
 ---
