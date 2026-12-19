@@ -1,0 +1,14 @@
+Status: active
+Logging: on (low)
+Default: deny (incoming), allow (outgoing), disabled (routed)
+New profiles: skip
+
+To                         Action      From
+--                         ------      ----
+22/tcp                     ALLOW IN    Anywhere                   # Admin SSH
+80/tcp                     ALLOW IN    Anywhere                   # HTTP to HTTPS Redirect
+443/tcp                    ALLOW IN    Anywhere                   # HTTPS Portal, Verifier & mTLS Upload
+22/tcp (v6)                ALLOW IN    Anywhere (v6)              # Admin SSH
+80/tcp (v6)                ALLOW IN    Anywhere (v6)              # HTTP to HTTPS Redirect
+443/tcp (v6)               ALLOW IN    Anywhere (v6)              # HTTPS Portal, Verifier & mTLS Upload
+

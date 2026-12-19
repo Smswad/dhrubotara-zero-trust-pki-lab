@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+import os
+import sys
+import subprocess
+
+if os.geteuid() != 0:
+    sys.stderr.write("ERROR: Run this console as root (sudo -i).\n")
+    sys.exit(1)
+
+os.environ.setdefault("DISPLAY", ":0")
+
+import gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk, Gdk
+
+CA_CNF = "/opt/pki/issuing/issuing-ca.cnf"
+INDEX_TXT = "/opt/pki/issuing/index.txt"
+CERTS_DIR = "/opt/pki/issuing/certs"
+CRL_OUT = "/opt/pki/issuing/crl/issuing-ca.crl"
+PROTECTED_SERIALS = {"1001", "1002", "1003"}
+
+CSS = """
+window, notebook, stack, box, grid { background-color: #0b1120; color: #e2e8f0; }
+frame > border { border: 1px solid #1f2937; border-radius: 6px; }
+frame > label { color: #94a3b8; font-weight: bold; }
+entry, combobox button { background-color: #0f172a; color: #f8fafc; border: 1px solid #334155; border-radius: 4px; }
+treeview { background-color: #0f172a; color: #e2e8f0; }
+treeview header button { background-color: #1e293b; color: #f8fafc; font-weight: bold; }
+textview, textview text { background-color: #030712; color: #4ade80; font-family: monospace; font-size: 10pt; }
+notebook tab { background-color: #111827; color: #cbd5e1; padding: 6px 14px; }
+notebook tab:checked { background-color: #2563eb; color: #ffffff; }
+button.btn-primary { background: #2563eb; color: #ffffff; font-weight: bold; border-radius: 5px; }
+button.btn-danger { background: #dc2626; color: #ffffff; font-weight: bold; border-radius: 5px; }
+button.btn-ok { background: #16a34a; color: #ffffff; font-weight: bold; border-radius: 5px; }
+button.btn-muted { background: #334155; color: #f8fafc; border-radius: 5px; }
+.title-lbl { color: #38bdf8; font-size: 15pt; font-weight: bold; }
+.sub-lbl { color: #94a3b8; font-size: 9.5pt; }
+.crl-lbl { color: #cbd5e1; font-family: monospace; font-size: 9.5pt; }
+"""
+
+
+class IssuingCAConsole(Gtk.Window):
+    def __init__(self):
+        super().__init__(title="Dhrubotara Issuing CA — Local Admin Console (Root Only)")
+        self.set_default_size(980, 720)
+        self.set_border_width(12)
+
+        provider = Gtk.CssProvider()
+        provider.load_from_data(CSS.encode("utf-8"))
+        Gtk.StyleContext.add_provider_for_screen(
+            Gdk.Screen.get_default(), provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+        )
+
+        root_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        self.add(root_box)
+
+        # Header
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        title = Gtk.Label(label="Dhrubotara Issuing CA — Local Admin Console")
+        title.get_style_context().add_class("title-lbl")
+        title.set_xalign(0)
+        sub = Gtk.Label(label="Zero-Port Native GTK3 App | Root Only | 10.10.15.11")
+        sub.get_style_context().add_class("sub-lbl")
+        hdr.pack_start(title, True, True, 0)
+        hdr.pack_end(sub, False, False, 0)
+        root_box.pack_start(hdr, False, False, 0)
+
+        # Passphrase bar (in-memory only)
+        pw_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        pw_lbl = Gtk.Label(label="Issuing CA Passphrase (in-memory only):")
+        self.pass_entry = Gtk.Entry()
+        self.pass_entry.set_visibility(False)
+        self.pass_entry.set_invisible_char("*")
+        self.pass_entry.set_width_chars(32)
+
+        btn_clear = Gtk.Button(label="Clear")
+        btn_clear.get_style_context().add_class("btn-muted")
+        btn_clear.connect("clicked", lambda *_: self.pass_entry.set_text(""))
+
+        btn_refresh = Gtk.Button(label="Refresh CA State")
+        btn_refresh.get_style_context().add_class("btn-primary")
+        btn_refresh.connect("clicked", lambda *_: self.refresh_all())
+
+        pw_box.pack_start(pw_lbl, False, False, 0)
+        pw_box.pack_start(self.pass_entry, False, False, 0)
+        pw_box.pack_start(btn_clear, False, False, 0)
+        pw_box.pack_end(btn_refresh, False, False, 0)
+        root_box.pack_start(pw_box, False, False, 0)
+
+        # Certificate Database Table (index.txt)
+        db_frame = Gtk.Frame(label=" Issued Certificates (/opt/pki/issuing/index.txt) ")
+        self.store = Gtk.ListStore(str, str, str, str, str)
+        self.tree = Gtk.TreeView(model=self.store)
+        for idx, (col_title, width) in enumerate([
+            ("Status", 80), ("Serial", 80), ("Expires (UTC)", 135), ("Revoked Info", 175), ("Subject DN", 440)
+        ]):
+            renderer = Gtk.CellRendererText()
+            col = Gtk.TreeViewColumn(col_title, renderer, text=idx)
+            col.set_min_width(width)
+            col.set_resizable(True)
+            self.tree.append_column(col)
+
+        db_scroll = Gtk.ScrolledWindow()
+        db_scroll.set_min_content_height(145)
+        db_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        db_scroll.add(self.tree)
+        db_frame.add(db_scroll)
+        root_box.pack_start(db_frame, False, False, 0)
+
+        # Action Tabs
+        nb = Gtk.Notebook()
+        root_box.pack_start(nb, False, False, 0)
+
+        # Tab 1: Revoke Certificate
+        t_rev = Gtk.Grid(column_spacing=10, row_spacing=10)
+        t_rev.set_border_width(12)
+        t_rev.attach(Gtk.Label(label="Certificate (.crt):", xalign=0), 0, 0, 1, 1)
+        self.rev_combo = Gtk.ComboBoxText()
+        self.rev_combo.set_hexpand(True)
+        t_rev.attach(self.rev_combo, 1, 0, 1, 1)
+
+        btn_bcert = Gtk.Button(label="Browse...")
+        btn_bcert.get_style_context().add_class("btn-muted")
+        btn_bcert.connect("clicked", self.browse_cert)
+        t_rev.attach(btn_bcert, 2, 0, 1, 1)
+
+        t_rev.attach(Gtk.Label(label="Revocation Reason:", xalign=0), 0, 1, 1, 1)
+        self.reason_combo = Gtk.ComboBoxText()
+        for r in ["keyCompromise", "superseded", "cessationOfOperation", "affiliationChanged", "unspecified"]:
+            self.reason_combo.append_text(r)
+        self.reason_combo.set_active(0)
+        t_rev.attach(self.reason_combo, 1, 1, 1, 1)
+
+        btn_revoke = Gtk.Button(label="Revoke & Republish CRL")
+        btn_revoke.get_style_context().add_class("btn-danger")
+        btn_revoke.connect("clicked", self.revoke_and_publish)
+        t_rev.attach(btn_revoke, 1, 2, 1, 1)
+        nb.append_page(t_rev, Gtk.Label(label="Revoke Certificate"))
+
+        # Tab 2: Publish / Inspect CRL
+        t_crl = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        t_crl.set_border_width(12)
+        self.crl_label = Gtk.Label(label="")
+        self.crl_label.set_xalign(0)
+        self.crl_label.set_selectable(True)
+        self.crl_label.get_style_context().add_class("crl-lbl")
+        t_crl.pack_start(self.crl_label, False, False, 0)
+
+        btn_pub = Gtk.Button(label="Sign & Republish Live CRL (issuing-ca.crl)")
+        btn_pub.get_style_context().add_class("btn-ok")
+        btn_pub.set_halign(Gtk.Align.START)
+        btn_pub.connect("clicked", self.publish_crl_only)
+        t_crl.pack_start(btn_pub, False, False, 0)
+        nb.append_page(t_crl, Gtk.Label(label="Publish / Inspect CRL"))
+
+        # Tab 3: Grant / Sign CSR
+        t_sign = Gtk.Grid(column_spacing=10, row_spacing=10)
+        t_sign.set_border_width(12)
+        t_sign.attach(Gtk.Label(label="CSR File (.csr):", xalign=0), 0, 0, 1, 1)
+        self.csr_entry = Gtk.Entry()
+        self.csr_entry.set_hexpand(True)
+        t_sign.attach(self.csr_entry, 1, 0, 1, 1)
+
+        btn_bcsr = Gtk.Button(label="Browse...")
+        btn_bcsr.get_style_context().add_class("btn-muted")
+        btn_bcsr.connect("clicked", self.browse_csr)
+        t_sign.attach(btn_bcsr, 2, 0, 1, 1)
+
+        t_sign.attach(Gtk.Label(label="X.509 Profile:", xalign=0), 0, 1, 1, 1)
+        self.profile_combo = Gtk.ComboBoxText()
+        for p in ["branch_client_cert", "server_cert", "doc_signing_cert"]:
+            self.profile_combo.append_text(p)
+        self.profile_combo.set_active(0)
+        t_sign.attach(self.profile_combo, 1, 1, 1, 1)
+
+        t_sign.attach(Gtk.Label(label="Output Filename (.crt):", xalign=0), 0, 2, 1, 1)
+        self.out_crt_entry = Gtk.Entry()
+        self.out_crt_entry.set_text("new-cert.crt")
+        t_sign.attach(self.out_crt_entry, 1, 2, 1, 1)
+
+        btn_sign = Gtk.Button(label="Sign CSR & Issue Certificate")
+        btn_sign.get_style_context().add_class("btn-primary")
+        btn_sign.connect("clicked", self.sign_csr)
+        t_sign.attach(btn_sign, 1, 3, 1, 1)
+        nb.append_page(t_sign, Gtk.Label(label="Grant / Sign CSR"))
+
+        # Live OpenSSL Output Console
+        log_frame = Gtk.Frame(label=" Live OpenSSL Console Output ")
+        self.log_view = Gtk.TextView()
+        self.log_view.set_editable(False)
+        self.log_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        log_scroll = Gtk.ScrolledWindow()
+        log_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        log_scroll.add(self.log_view)
+        log_frame.add(log_scroll)
+        root_box.pack_start(log_frame, True, True, 0)
+
+        self.refresh_all()
+
+    def log(self, text):
+        buf = self.log_view.get_buffer()
+        buf.insert(buf.get_end_iter(), text + "\n")
+        mark = buf.create_mark(None, buf.get_end_iter(), False)
+        self.log_view.scroll_to_mark(mark, 0.0, True, 0.0, 1.0)
+
+    def alert(self, msg_type, title, body):
+        dlg = Gtk.MessageDialog(
+            transient_for=self, flags=0, message_type=msg_type,
+            buttons=Gtk.ButtonsType.OK, text=title
+        )
+        dlg.format_secondary_text(body)
+        dlg.run()
+        dlg.destroy()
+
+    def confirm(self, title, body):
+        dlg = Gtk.MessageDialog(
+            transient_for=self, flags=0, message_type=Gtk.MessageType.WARNING,
+            buttons=Gtk.ButtonsType.YES_NO, text=title
+        )
+        dlg.format_secondary_text(body)
+        resp = dlg.run()
+        dlg.destroy()
+        return resp == Gtk.ResponseType.YES
+
+    def require_passphrase(self):
+        pw = self.pass_entry.get_text()
+        if not pw:
+            self.alert(Gtk.MessageType.WARNING, "Passphrase Required", "Enter the Issuing CA passphrase in the top bar first.")
+            return None
+        return pw
+
+    def run_openssl(self, args, passphrase=None):
+        cmd = ["openssl"] + args
+        self.log("$ " + " ".join(cmd))
+        res = subprocess.run(
+            cmd,
+            input=(passphrase + "\n") if passphrase is not None else None,
+            capture_output=True, text=True
+        )
+        if res.stdout:
+            self.log(res.stdout.strip())
+        if res.stderr:
+            self.log(res.stderr.strip())
+        return res.returncode == 0
+
+    def refresh_all(self):
+        self.store.clear()
+        if os.path.isfile(INDEX_TXT):
+            with open(INDEX_TXT, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    parts = line.rstrip("\n").split("\t")
+                    if len(parts) >= 6:
+                        st = "VALID" if parts[0] == "V" else ("REVOKED" if parts[0] == "R" else parts[0])
+                        self.store.append([st, parts[3], parts[1], parts[2] or "-", parts[5]])
+
+        self.rev_combo.remove_all()
+        if os.path.isdir(CERTS_DIR):
+            certs = sorted(
+                os.path.join(CERTS_DIR, f) for f in os.listdir(CERTS_DIR)
+                if f.endswith(".crt") and not f.startswith(("root-ca", "issuing-ca", "ca-chain"))
+            )
+            for c in certs:
+                self.rev_combo.append_text(c)
+            if certs:
+                self.rev_combo.set_active(0)
+
+        if os.path.isfile(CRL_OUT):
+            res = subprocess.run(
+                ["openssl", "crl", "-in", CRL_OUT, "-noout", "-text"],
+                capture_output=True, text=True
+            )
+            lines = [
+                l.strip() for l in res.stdout.splitlines()
+                if any(k in l for k in ("Issuer:", "Last Update:", "Next Update:", "Serial Number:", "Revocation Date:", "No Revoked"))
+            ]
+            self.crl_label.set_text("\n".join(lines[:10]) or "CRL readable.")
+        else:
+            self.crl_label.set_text("CRL file not found at " + CRL_OUT)
+
+    def browse_cert(self, *_):
+        dlg = Gtk.FileChooserDialog(
+            title="Select Certificate (.crt)", transient_for=self, action=Gtk.FileChooserAction.OPEN
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        if os.path.isdir(CERTS_DIR):
+            dlg.set_current_folder(CERTS_DIR)
+        if dlg.run() == Gtk.ResponseType.OK:
+            path = dlg.get_filename()
+            self.rev_combo.append_text(path)
+            self.rev_combo.set_active(len(self.rev_combo.get_model()) - 1)
+        dlg.destroy()
+
+    def browse_csr(self, *_):
+        dlg = Gtk.FileChooserDialog(
+            title="Select CSR File (.csr)", transient_for=self, action=Gtk.FileChooserAction.OPEN
+        )
+        dlg.add_buttons(Gtk.STOCK_CANCEL, Gtk.ResponseType.CANCEL, Gtk.STOCK_OPEN, Gtk.ResponseType.OK)
+        dlg.set_current_folder("/opt/pki/issuing")
+        if dlg.run() == Gtk.ResponseType.OK:
+            self.csr_entry.set_text(dlg.get_filename())
+        dlg.destroy()
+
+    def revoke_and_publish(self, *_):
+        pw = self.require_passphrase()
+        if not pw:
+            return
+        cert_path = (self.rev_combo.get_active_text() or "").strip()
+        if not os.path.isfile(cert_path):
+            self.alert(Gtk.MessageType.ERROR, "Missing File", "Select a valid .crt file to revoke.")
+            return
+
+        serial_res = subprocess.run(
+            ["openssl", "x509", "-in", cert_path, "-noout", "-serial"],
+            capture_output=True, text=True
+        )
+        serial = serial_res.stdout.strip().replace("serial=", "").upper()
+
+        if serial in PROTECTED_SERIALS:
+            if not self.confirm(
+                "Protected Viva Certificate!",
+                f"Serial {serial} is an ACTIVE Viva demo certificate.\n"
+                "Revoking it will break your live Portal/Issuer demo!\n\n"
+                "Are you 100% sure you want to revoke it?"
+            ):
+                return
+
+        reason = self.reason_combo.get_active_text() or "keyCompromise"
+        if not self.confirm("Confirm Revocation", f"Revoke {os.path.basename(cert_path)} (serial={serial}) with reason '{reason}'?"):
+            return
+
+        ok1 = self.run_openssl(
+            ["ca", "-config", CA_CNF, "-batch", "-passin", "stdin",
+             "-revoke", cert_path, "-crl_reason", reason],
+            passphrase=pw
+        )
+        if not ok1:
+            self.alert(Gtk.MessageType.ERROR, "Revocation Failed", "Check the OpenSSL output log (wrong passphrase or already revoked).")
+            return
+
+        ok2 = self.run_openssl(
+            ["ca", "-config", CA_CNF, "-batch", "-passin", "stdin", "-gencrl", "-out", CRL_OUT],
+            passphrase=pw
+        )
+        self.refresh_all()
+        if ok2:
+            self.alert(
+                Gtk.MessageType.INFO, "Revoked & Published",
+                f"Serial {serial} revoked and issuing-ca.crl updated.\n\n"
+                "Next: Run /usr/local/sbin/sync-dhrubotara-crl.sh on CSE487-Server."
+            )
+
+    def publish_crl_only(self, *_):
+        pw = self.require_passphrase()
+        if not pw:
+            return
+        ok = self.run_openssl(
+            ["ca", "-config", CA_CNF, "-batch", "-passin", "stdin", "-gencrl", "-out", CRL_OUT],
+            passphrase=pw
+        )
+        self.refresh_all()
+        if ok:
+            self.alert(Gtk.MessageType.INFO, "CRL Published", "Fresh issuing-ca.crl signed and published to http://crl.dhrubotara.test/issuing-ca.crl")
+        else:
+            self.alert(Gtk.MessageType.ERROR, "CRL Failed", "Failed to publish CRL. Check passphrase in the log.")
+
+    def sign_csr(self, *_):
+        pw = self.require_passphrase()
+        if not pw:
+            return
+        csr_path = self.csr_entry.get_text().strip()
+        out_name = os.path.basename(self.out_crt_entry.get_text().strip())
+        if not os.path.isfile(csr_path):
+            self.alert(Gtk.MessageType.ERROR, "Missing CSR", "Select a valid .csr file first.")
+            return
+        if not out_name.endswith(".crt"):
+            out_name += ".crt"
+        out_path = os.path.join(CERTS_DIR, out_name)
+        profile = self.profile_combo.get_active_text() or "branch_client_cert"
+
+        ok = self.run_openssl(
+            ["ca", "-config", CA_CNF, "-batch", "-passin", "stdin",
+             "-extensions", profile, "-days", "365", "-notext", "-md", "sha256",
+             "-in", csr_path, "-out", out_path],
+            passphrase=pw
+        )
+        self.refresh_all()
+        if ok:
+            self.alert(Gtk.MessageType.INFO, "Certificate Issued", f"Signed certificate saved to:\n{out_path}")
+        else:
+            self.alert(Gtk.MessageType.ERROR, "Signing Failed", "CSR signing failed. Check the OpenSSL log below.")
+
+
+if __name__ == "__main__":
+    win = IssuingCAConsole()
+    win.connect("destroy", Gtk.main_quit)
+    win.show_all()
+    Gtk.main()

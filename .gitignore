@@ -1,0 +1,29 @@
+# Cryptographic keys & sensitive artifacts (NEVER COMMIT)
+*.key
+*.pem
+*.p12
+*.pfx
+*.csr
+*.srl
+*.pass
+*.der
+*.crt
+*.crl
+index.txt*
+serial*
+private/
+
+# OS & Editor noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+__pycache__/
+*.pyc
+.vscode/
+
+# Large raw video files (link Drive/YouTube in README instead)
+*.mp4
+*.mkv
+*.mov
+*.avi

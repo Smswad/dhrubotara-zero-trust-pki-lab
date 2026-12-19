@@ -1,0 +1,4 @@
+#!/bin/bash
+xhost +SI:localuser:root >/dev/null
+sudo /usr/local/sbin/dhrubotara-ca-console
+xhost -SI:localuser:root >/dev/null
